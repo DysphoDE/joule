@@ -26,18 +26,23 @@ public enum ProcessProbe {
     /// Reads every process the current user may inspect. Root-owned processes
     /// (kernel_task, WindowServer …) are not readable without privileges; their
     /// energy ends up in the measured system remainder instead.
-    public static func readAll() -> [ProcessReading] {
+    public static func readAll() -> [ProcessReading] { scan().processes }
+
+    /// Like `readAll`, plus the executable paths of the processes whose counters are off limits
+    /// (the kernel's own pid 0 included, with an empty path).
+    public static func scan() -> (processes: [ProcessReading], others: [pid_t: String]) {
         var capacity = Int(proc_listallpids(nil, 0)) + 128
         var pids: [pid_t] = []
         for _ in 0..<4 {
             var buffer = [pid_t](repeating: 0, count: capacity)
             // The size argument is in bytes, the return value is a count.
             let count = Int(proc_listallpids(&buffer, Int32(capacity * MemoryLayout<pid_t>.size)))
-            if count < 0 { return [] }
+            if count < 0 { return ([], [:]) }
             if count < capacity { pids = Array(buffer.prefix(count)); break }
             capacity *= 2
         }
         var readings: [ProcessReading] = []
+        var others: [pid_t: String] = [0: ""]
         readings.reserveCapacity(pids.count)
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         for pid in pids where pid > 0 {
@@ -47,9 +52,9 @@ public enum ProcessProbe {
                     proc_pid_rusage(pid, RUSAGE_INFO_V6, $0)
                 }
             }
-            guard rc == 0 else { continue }
             let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
             let path = pathLength > 0 ? String(cString: pathBuffer) : ""
+            guard rc == 0 else { others[pid] = path; continue }
             var name = path.isEmpty ? "" : (path as NSString).lastPathComponent
             if name.isEmpty {
                 var nameBuffer = [CChar](repeating: 0, count: 256)
@@ -67,7 +72,7 @@ public enum ProcessProbe {
                 idleWakeups: usage.ri_pkg_idle_wkups
             ))
         }
-        return readings
+        return (readings, others)
     }
 
     private static let timebase: mach_timebase_info_data_t = {

@@ -72,20 +72,24 @@ public enum DemoData {
                 let w = demo.watts * busy * Double.random(in: 0.4...1.6, using: &rng)
                 var members: [String: Double] = [:]
                 for (i, m) in demo.members.enumerated() { members[m] = w * 60 / Double(i + 1) / 1.8 }
-                usages.append(AppUsage(app: demo.identity, joules: w * 60, cpuSeconds: w * 9, gpuSeconds: demo.gpu * 60 * busy,
-                                       idleWakeups: w * 900, members: members))
+                let gpuSeconds = demo.gpu * 60 * busy
+                var usage = AppUsage(app: demo.identity, joules: w * 60 + gpuSeconds * gpuWatts, cpuSeconds: w * 9, gpuSeconds: gpuSeconds,
+                                     idleWakeups: w * 900, members: members)
+                usage.gpuJoules = gpuSeconds * gpuWatts
+                usages.append(usage)
             }
             let measured = usages.reduce(0) { $0 + $1.joules }
-            let base = 3.2 + 2.5 * (hour > 19 ? 0.6 : 1.0) + Double.random(in: 0...1.5, using: &rng)
-            let gpuDraw = usages.reduce(0) { $0 + $1.gpuSeconds } / 60 * 14
-            let watts = measured / 60 + base + gpuDraw
+            // Dimmer in the evening.
+            let display = (hour > 19 ? 1.1 : 2.0) + Double.random(in: 0...0.6, using: &rng)
+            let base = 1.8 + Double.random(in: 0...1.5, using: &rng)
+            let watts = measured / 60 + display + base
             if source == .battery { percent -= watts / 60 / fullWh * 100 }
             if source == .charging { percent += 1.1 }
             percent = min(100, max(3, percent))
             let end = t.addingTimeInterval(60)
             let front = usages.filter { $0.app.category == .app }.max { $0.joules < $1.joules }?.app.key
             try store.record(power: PowerSample(start: t, end: end, source: source, percent: percent, watts: watts,
-                                                remainingWh: percent / 100 * fullWh, fullWh: fullWh, brightness: 0.6, frontmost: front),
+                                                remainingWh: percent / 100 * fullWh, fullWh: fullWh, brightness: 0.6, frontmost: front, displayWatts: display),
                              interval: Interval(start: t, end: end, usages: usages))
             t = end
         }
@@ -109,8 +113,12 @@ public enum DemoData {
         }
     }
 
-    public static func live() -> [(AppIdentity, Double, Double)] {
-        apps.prefix(6).map { ($0.identity, $0.watts * Double.random(in: 0.4...0.9), $0.gpu) }
+    /// Draw of one fully busy second of GPU time in the sample data.
+    static let gpuWatts = 14.0
+
+    /// App, watts (processor plus graphics), share of GPU time, graphics watts.
+    public static func live() -> [(AppIdentity, Double, Double, Double)] {
+        apps.prefix(6).map { ($0.identity, $0.watts * Double.random(in: 0.4...0.9) + $0.gpu * gpuWatts, $0.gpu, $0.gpu * gpuWatts) }
     }
 }
 

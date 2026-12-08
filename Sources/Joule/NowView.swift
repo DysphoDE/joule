@@ -56,14 +56,14 @@ private struct NowHeader: View {
                 Spacer(minLength: 20)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(Format.watts(power.systemWatts))
+                        Text(Format.watts(monitor.liveWatts ?? power.systemWatts))
                             .font(.system(size: 24, weight: .semibold).monospacedDigit())
                             .foregroundStyle(Theme.accent)
                             .contentTransition(.numericText())
                         Spacer()
                         Text("gerade, ganzer Mac").font(.system(size: 11)).foregroundStyle(.secondary)
                     }
-                    PowerSplitView(total: power.systemWatts, split: monitor.liveSplit, compact: true)
+                    PowerSplitView(total: monitor.liveWatts ?? power.systemWatts, split: monitor.liveSplit)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(width: 330)
@@ -100,7 +100,7 @@ private struct LiveAppsCard: View {
                     }
                     .animation(.smooth, value: monitor.liveApps.map(\.id))
                 }
-                Text("Prozessor-Energie. Bildschirm und Grafik stecken in „Display & Hardware“.")
+                Text("Prozessor, Grafik und Neural Engine je App. Display und übrige Hardware stehen oben in der Aufteilung.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
@@ -118,7 +118,12 @@ struct LiveAppRow: View {
             HStack(spacing: 6) {
                 Text(item.app.name).font(.system(size: compact ? 12.5 : 13)).lineLimit(1)
                 if item.background && !compact && item.app.category == .app { Pill(text: "Hintergrund") }
-                if item.gpuShare >= 0.05 && !compact { Pill(text: "GPU \(Format.share(item.gpuShare))", color: .purple) }
+                if !compact {
+                    // Watts where the graphics chip reports energy, otherwise its share of time.
+                    if item.gpuWatts >= 0.2 { Pill(text: "Grafik \(Format.watts(item.gpuWatts))", color: .purple) }
+                    else if item.gpuWatts == 0, item.gpuShare >= 0.05 { Pill(text: "GPU \(Format.share(item.gpuShare))", color: .purple) }
+                    if item.aneWatts >= 0.2 { Pill(text: "Neural Engine \(Format.watts(item.aneWatts))", color: .teal) }
+                }
                 if item.estimated && !compact { EstimatedPill() }
             }
             Spacer(minLength: 8)
@@ -275,49 +280,72 @@ struct ErrorBanner: View {
 struct PowerSplitView: View {
     var total: Double
     var split: LiveSplit?
-    var compact = false
 
-    /// Name, short name for the compact legend, watts, colour.
-    private var parts: [(String, String, Double, Color)] {
+    private struct Part: Identifiable {
+        var name: String
+        var watts: Double
+        var color: Color
+        var id: String { name }
+    }
+
+    private var parts: [Part] {
         guard let split else { return [] }
-        return [(String(localized: "Apps"), String(localized: "Apps"), split.apps, Theme.apps),
-                (String(localized: "macOS-Dienste"), String(localized: "Dienste"), split.services, Theme.services),
-                (String(localized: "Display & Hardware"), String(localized: "Display & Co."), split.hardware(total: total), Theme.hardware)]
+        var parts = [Part(name: String(localized: "Apps"), watts: split.apps, color: Theme.apps),
+                     Part(name: String(localized: "macOS-Dienste"), watts: split.services, color: Theme.services)]
+        if let display = split.display {
+            parts.append(Part(name: String(localized: "Display"), watts: display, color: Theme.display))
+            // Short: the menu bar panel has room for two narrow columns.
+            parts.append(Part(name: String(localized: "Hardware"), watts: split.hardware(total: total), color: Theme.hardware))
+        } else {
+            parts.append(Part(name: String(localized: "Display & Hardware"), watts: split.hardware(total: total), color: Theme.hardware))
+        }
+        return parts
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             GeometryReader { proxy in
                 HStack(spacing: 2) {
                     if parts.isEmpty {
                         Capsule().fill(Theme.track)
                     } else {
-                        let sum = max(0.001, parts.reduce(0) { $0 + $1.2 })
-                        ForEach(parts, id: \.0) { part in
-                            Rectangle().fill(part.3)
-                                .frame(width: max(part.2 > 0.01 ? 3 : 0, (proxy.size.width - 4) * part.2 / sum))
+                        let sum = max(0.001, parts.reduce(0) { $0 + $1.watts })
+                        let gaps = CGFloat(parts.count - 1) * 2
+                        ForEach(parts) { part in
+                            Rectangle().fill(part.color)
+                                .frame(width: max(part.watts > 0.01 ? 3 : 0, (proxy.size.width - gaps) * part.watts / sum))
                         }
                     }
                 }
                 .clipShape(Capsule())
             }
-            .frame(height: compact ? 6 : 8)
-            HStack(spacing: compact ? 10 : 16) {
+            .frame(height: 6)
+            // Two columns of fixed height: the menu bar panel must not change size while measuring.
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 3) {
                 if parts.isEmpty {
-                    Text("Aufteilung wird gemessen …").foregroundStyle(.secondary)
+                    GridRow { Text("Aufteilung wird gemessen …").foregroundStyle(.secondary).gridCellColumns(2) }
                 } else {
-                    ForEach(parts, id: \.0) { part in
-                        HStack(spacing: 4) {
-                            Circle().fill(part.3).frame(width: 6, height: 6)
-                            Text(compact ? part.1 : part.0)
-                                .foregroundStyle(.secondary)
-                            Text(Format.watts(part.2)).monospacedDigit()
+                    ForEach(Array(stride(from: 0, to: parts.count, by: 2)), id: \.self) { index in
+                        GridRow {
+                            legend(parts[index])
+                            if index + 1 < parts.count { legend(parts[index + 1]) } else { Color.clear.frame(height: 1) }
                         }
-                        .lineLimit(1)
                     }
                 }
             }
-            .font(.system(size: compact ? 10.5 : 11.5))
+            .font(.system(size: 10.5))
+            .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30, alignment: .topLeading)
         }
+    }
+
+    private func legend(_ part: Part) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(part.color).frame(width: 6, height: 6)
+            Text(part.name).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text(Format.watts(part.watts)).monospacedDigit()
+        }
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

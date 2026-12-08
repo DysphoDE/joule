@@ -53,6 +53,38 @@ struct AccountantTests {
         expect(interval.usages.first?.gpuSeconds == 30)
     }
 
+    /// Mach ticks for a process start `seconds` on the snapshots' awake clock.
+    static func ticks(_ seconds: Double) -> UInt64 {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return UInt64(seconds * 1e9) * UInt64(info.denom) / UInt64(info.numer)
+    }
+
+    func processLaunchedBetweenSnapshotsCountsFromZero() throws {
+        var accountant = Accountant(resolver: resolver)
+        let old = "/Applications/Old.app/Contents/MacOS/Old", new = "/Applications/New.app/Contents/MacOS/New"
+        _ = accountant.ingest(snapshot(0, [process(1, path: old)]))
+        // New launched 30 s in (awake clock 130 s); Late appears now but started long ago, so its past is unknown.
+        let interval = try require(accountant.ingest(snapshot(60, [
+            process(1, path: old, cpu: 1_000_000_000, energy: 1_000_000_000),
+            process(2, path: new, cpu: 2_000_000_000, energy: 5_000_000_000, start: Self.ticks(130)),
+            process(3, path: "/Applications/Late.app/Contents/MacOS/Late", cpu: 9_000_000_000, energy: 9_000_000_000, start: Self.ticks(50)),
+        ], gpu: [2: 4_000_000_000])))
+        let byName = Dictionary(uniqueKeysWithValues: interval.usages.map { ($0.app.name, $0) })
+        expect(byName["New"]?.joules == 5)
+        expect(byName["New"]?.gpuSeconds == 4)
+        expect(byName["Old"]?.joules == 1)
+        expect(byName["Late"] == nil)
+    }
+
+    func firstGPUUseOfARunningProcessCounts() throws {
+        var accountant = Accountant(resolver: resolver)
+        let path = "/Applications/Model.app/Contents/MacOS/Model"
+        _ = accountant.ingest(snapshot(0, [process(7, path: path)]))
+        let interval = try require(accountant.ingest(snapshot(60, [process(7, path: path, cpu: 1)], gpu: [7: 20_000_000_000])))
+        expect(interval.usages.first?.gpuSeconds == 20)
+    }
+
     func systemAppsAreAppsButFrameworkBundlesAreNot() throws {
         let mail = resolver.identity(for: process(1, path: "/System/Applications/Mail.app/Contents/MacOS/Mail"), processes: [:])
         let spotlight = resolver.identity(for: process(2, path: "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight"), processes: [:])
@@ -60,6 +92,218 @@ struct AccountantTests {
         expect(mail.category == .app)
         expect(spotlight.category == .system)
         expect(tool.category == .tool)
+    }
+}
+
+struct GraphicsTests {
+    func heavyNewcomerGetsTheEnergyNotTheCompositor() throws {
+        let model = GPUModel()
+        // A compositor alone: a tenth of the time on a nearly idle chip.
+        for _ in 0..<5 { _ = model.share(joules: 1.5, duration: 5, seconds: ["ws": 0.5]) }
+        // A language model joins; the compositor's time stretches because the chip is busy.
+        var shares: [String: Double] = [:]
+        for _ in 0..<3 { shares = model.share(joules: 175, duration: 5, seconds: ["ws": 0.9, "llm": 4.2]) }
+        let total = shares.values.reduce(0, +)
+        expect(abs(total - (175 - 0.15 * 5)) < 0.01)
+        expect((shares["llm"] ?? 0) > total * 0.95)
+        // It exits mid-interval: its last joules have no owner, the compositor must not inherit them.
+        let after = model.share(joules: 60, duration: 5, seconds: ["ws": 0.6], complete: false)
+        expect((after["ws"] ?? 0) < 5)
+    }
+
+    func twoStrangersShareByTime() throws {
+        let shares = GPUModel().share(joules: 100.75, duration: 5, seconds: ["a": 3, "b": 1])
+        expect(abs((shares["a"] ?? 0) - 75) < 0.01)
+        expect(abs((shares["b"] ?? 0) - 25) < 0.01)
+    }
+
+    func gpuEnergyLandsOnTheAppAndItsProcess() throws {
+        var accountant = Accountant(resolver: resolver)
+        let path = "/Applications/Game.app/Contents/MacOS/Game"
+        var first = snapshot(0, [process(7, path: path)], gpu: [7: 1_000_000_000])
+        first.gpuEnergy = 5_000_000_000
+        _ = accountant.ingest(first)
+        var second = snapshot(60, [process(7, path: path, cpu: 1_000_000_000, energy: 10_000_000_000)], gpu: [7: 31_000_000_000])
+        second.gpuEnergy = 605_000_000_000
+        // The processor rail drew 0.25 W × 60 s = 15 J for 10 J on the counters.
+        let interval = try require(accountant.ingest(second, cpuRailWatts: 0.25))
+        let game = try require(interval.usages.first)
+        expect(interval.cpuScale == 1.5)
+        expect(interval.gpuJoules == 600)
+        // 600 J minus the chip's idle floor of 0.15 W.
+        expect(abs(game.gpuJoules - 591) < 0.01)
+        expect(abs(game.joules - 606) < 0.01)
+        expect(abs((game.members["Game"] ?? 0) - 606) < 0.01)
+    }
+
+    func railScaleStaysWithinBounds() throws {
+        var accountant = Accountant(resolver: resolver)
+        let path = "/Applications/A.app/Contents/MacOS/A"
+        _ = accountant.ingest(snapshot(0, [process(1, path: path)]))
+        // Idle: the rail's standing draw is not blown up onto the one process that ran.
+        let idle = try require(accountant.ingest(snapshot(60, [process(1, path: path, cpu: 1, energy: 1_000_000_000)]), cpuRailWatts: 1))
+        expect(idle.cpuScale == 2)
+        expect(idle.usages.first?.joules == 2)
+        // A sampled rail below the counters (a burst between samples) never scales down.
+        let burst = try require(accountant.ingest(snapshot(120, [process(1, path: path, cpu: 2, energy: 601_000_000_000)]), cpuRailWatts: 5))
+        expect(burst.cpuScale == 1)
+    }
+
+    func railAverageWeightsByTime() throws {
+        let start = Date(timeIntervalSince1970: 0)
+        let readings = [RailReading(date: start.addingTimeInterval(1), system: 10, cpu: 2),
+                        RailReading(date: start.addingTimeInterval(4), system: 20, cpu: nil, display: 1)]
+        let average = RailAverage.of(readings, from: start, maxGap: 15)
+        expect(average.system == 17.5)
+        expect(average.cpu == 2)
+        expect(average.display == 1)
+        expect(RailAverage.of([], from: start, maxGap: 15).system == nil)
+        expect(RailReading(date: start, system: 30, battery: 31).total(onBattery: true) == 31)
+        expect(RailReading(date: start, system: 30, battery: 31).total(onBattery: false) == 30)
+        expect(GPUEnergyProbe.nanojoules(3, unit: "mJ") == 3_000_000)
+        expect(GPUEnergyProbe.nanojoules(3, unit: "kWh") == nil)
+    }
+}
+
+struct CoalitionTests {
+    let app = "/Applications/Build.app/Contents/MacOS/Build"
+    let windowServer = "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer"
+
+    /// Coalition 10: an app whose main process (pid 1) is readable. Coalition 20: WindowServer (pid 2), owned by root.
+    func snap(_ t: Double, app energy: UInt64, appProcess: UInt64, ws: UInt64 = 0, gpu: (app: UInt64, ws: UInt64) = (0, 0), chip: UInt64? = nil,
+              extra: [UInt64: CoalitionReading] = [:]) -> Accountant.Snapshot {
+        var snapshot = snapshot(t, [process(1, path: app, cpu: appProcess / 2, energy: appProcess)])
+        snapshot.coalitions = [10: CoalitionReading(cpuNanos: energy / 2, gpuNanos: gpu.app / 30, energyNanojoules: energy, gpuEnergyNanojoules: gpu.app, idleWakeups: 0),
+                               20: CoalitionReading(cpuNanos: ws / 2, gpuNanos: gpu.ws / 30, energyNanojoules: ws, gpuEnergyNanojoules: gpu.ws, idleWakeups: 0)]
+            .merging(extra) { $1 }
+        snapshot.membership = [1: 10, 2: 20]
+        snapshot.others = [2: windowServer]
+        snapshot.gpuEnergy = chip
+        return snapshot
+    }
+
+    func exitedProcessesAndRootDaemonsAreCounted() throws {
+        var accountant = Accountant(resolver: resolver)
+        _ = accountant.ingest(snap(0, app: 0, appProcess: 0))
+        // The app's coalition used 100 J, only 20 J of it by the process still alive: compilers came and went.
+        let interval = try require(accountant.ingest(snap(60, app: 100_000_000_000, appProcess: 20_000_000_000, ws: 30_000_000_000)))
+        expect(interval.byCoalition)
+        let build = try require(interval.usages.first { $0.app.name == "Build" })
+        expect(build.joules == 100)
+        expect(build.cpuSeconds == 50)
+        expect(build.members["Build"] == 20)
+        expect(build.members[Accountant.otherProcesses] == 80)
+        let ws = try require(interval.usages.first { $0.app.name == "WindowServer" })
+        expect(ws.joules == 30)
+        expect(ws.estimatedJoules == 0)
+        expect(ws.app.category == .system)
+        expect(ws.members["WindowServer"] == 30)
+        // The rail scales everything, members included.
+        let scaled = try require(accountant.ingest(snap(120, app: 200_000_000_000, appProcess: 40_000_000_000, ws: 30_000_000_000), cpuRailWatts: 2.5))
+        expect(scaled.cpuScale == 1.5)
+        expect(scaled.usages.first?.joules == 150)
+        expect(scaled.usages.first?.members[Accountant.otherProcesses] == 120)
+    }
+
+    func kernelBillsGraphicsPerCoalition() throws {
+        var accountant = Accountant(resolver: resolver)
+        _ = accountant.ingest(snap(0, app: 0, appProcess: 0, chip: 0))
+        // The chip counted 2000 J; the kernel billed 1800 J to the app and 100 J to WindowServer.
+        let interval = try require(accountant.ingest(snap(60, app: 6_000_000_000, appProcess: 6_000_000_000, ws: 1_000_000_000,
+                                                          gpu: (1_800_000_000_000, 100_000_000_000), chip: 2_000_000_000_000)))
+        let build = try require(interval.usages.first { $0.app.name == "Build" })
+        // Proportions from the bill, amount from the chip: 1800 of 1900 billed joules, of 2000 measured.
+        expect(abs(build.gpuJoules - 2000 * 18 / 19) < 0.001)
+        expect(abs(build.joules - (6 + 2000 * 18 / 19)) < 0.001)
+        expect(build.gpuSeconds == 60)
+        expect(interval.gpuJoules == 2000)
+        let total = interval.usages.reduce(0) { $0 + $1.gpuJoules }
+        expect(abs(total - 2000) < 0.001)
+    }
+
+    func graphicsOfAnExitedProcessIsNotPinnedOnAHelper() throws {
+        var accountant = Accountant(resolver: resolver)
+        var first = snap(0, app: 0, appProcess: 0, chip: 0)
+        first.gpu = [1: 0]
+        _ = accountant.ingest(first)
+        // The coalition was on the GPU for 40 s, its surviving process only for 4 s of them.
+        var second = snap(60, app: 6_000_000_000, appProcess: 6_000_000_000, gpu: (1_200_000_000_000, 0), chip: 1_200_000_000_000)
+        second.gpu = [1: 4_000_000_000]
+        let build = try require(try require(accountant.ingest(second)).usages.first { $0.app.name == "Build" })
+        expect(build.gpuSeconds == 40)
+        expect(abs((build.members["Build"] ?? 0) - (6 + 120)) < 0.001)
+        expect(abs((build.members[Accountant.otherProcesses] ?? 0) - 1080) < 0.001)
+    }
+
+    func neuralEngineEnergyCountsForItsApp() throws {
+        var accountant = Accountant(resolver: resolver)
+        var first = snap(0, app: 0, appProcess: 0)
+        first.coalitions[10]?.aneEnergyNanojoules = 1_000_000_000
+        first.coalitions[20]?.aneEnergyNanojoules = 0
+        _ = accountant.ingest(first)
+        var second = snap(60, app: 6_000_000_000, appProcess: 6_000_000_000, ws: 1_000_000_000)
+        second.coalitions[10]?.aneEnergyNanojoules = 121_000_000_000
+        second.coalitions[20]?.aneEnergyNanojoules = 0
+        let interval = try require(accountant.ingest(second, cpuRailWatts: 0.175))
+        let build = try require(interval.usages.first { $0.app.name == "Build" })
+        // 6 J processor × 1.5 from the rail, plus 120 J Neural Engine that the rail factor must not touch.
+        expect(interval.cpuScale == 1.5)
+        expect(build.aneJoules == 120)
+        expect(build.joules == 129)
+        expect(build.members[Accountant.neuralEngine] == 120)
+        expect(interval.usages.first { $0.app.name == "WindowServer" }?.aneJoules == 0)
+
+        // A misread layout would show as an impossible power and is dropped.
+        var third = snap(120, app: 7_000_000_000, appProcess: 7_000_000_000, ws: 1_000_000_000)
+        third.coalitions[10]?.aneEnergyNanojoules = 9_000_000_000_000
+        third.coalitions[20]?.aneEnergyNanojoules = 0
+        let absurd = try require(accountant.ingest(third))
+        expect(absurd.usages.first { $0.app.name == "Build" }?.aneJoules == 0)
+    }
+
+    func billThatContradictsTheChipIsNotUsed() throws {
+        var accountant = Accountant(resolver: resolver)
+        _ = accountant.ingest(snap(0, app: 0, appProcess: 0, chip: 0))
+        // A kernel whose layout Joule misreads: the "graphics energy" is some other, huge counter.
+        let interval = try require(accountant.ingest(snap(60, app: 6_000_000_000, appProcess: 6_000_000_000,
+                                                          gpu: (90_000_000_000_000, 0), chip: 600_000_000_000)))
+        let build = try require(interval.usages.first { $0.app.name == "Build" })
+        // Falls back to sharing the chip's 600 J by GPU time (minus its idle floor).
+        expect(abs(build.gpuJoules - 591) < 0.01)
+    }
+
+    func newCoalitionCountsFromZeroAnOldUnseenOneDoesNot() throws {
+        var accountant = Accountant(resolver: resolver)
+        _ = accountant.ingest(snap(0, app: 0, appProcess: 0))
+        var second = snap(60, app: 1_000_000_000, appProcess: 1_000_000_000, extra: [
+            // Created since (id above everything seen before): all of its 40 J are new.
+            30: CoalitionReading(cpuNanos: 1, energyNanojoules: 40_000_000_000),
+            // Older than the newest known one but never seen: its past is unknown.
+            15: CoalitionReading(cpuNanos: 1, energyNanojoules: 70_000_000_000),
+        ])
+        second.membership[3] = 30
+        second.membership[4] = 15
+        second.others[3] = "/usr/libexec/fresh"
+        second.others[4] = "/usr/libexec/stale"
+        let interval = try require(accountant.ingest(second))
+        expect(interval.usages.first { $0.app.name == "fresh" }?.joules == 40)
+        expect(interval.usages.first { $0.app.name == "stale" } == nil)
+    }
+
+    func kernelLayoutIsFoundByItsLandmark() throws {
+        var fields = [UInt64](repeating: 0, count: 64)
+        fields[3] = 24_000_000; fields[5] = 9; fields[8] = 5; fields[11] = 77
+        // No landmark: the stable fields are still read, graphics energy is unknown.
+        expect(CoalitionProbe.parse(fields)?.gpuEnergyNanojoules == nil)
+        expect(CoalitionProbe.parse(fields)?.energyNanojoules == 77)
+        expect(CoalitionProbe.parse(fields)?.idleWakeups == 9)
+        // The landmark at 23 (this Mac's kernel) and at 21 (older layout) both lead to the field 18 words on.
+        fields[23] = 7; fields[41] = 1234; fields[39] = 55
+        expect(CoalitionProbe.parse(fields)?.gpuEnergyNanojoules == 1234)
+        expect(CoalitionProbe.parse(fields)?.aneEnergyNanojoules == 55)
+        fields[23] = 0; fields[21] = 7; fields[39] = 99
+        expect(CoalitionProbe.parse(fields)?.gpuEnergyNanojoules == 99)
+        expect(CoalitionProbe.parse([1, 2, 3]) == nil)
     }
 }
 
@@ -189,6 +433,35 @@ struct StoreTests {
         expect(sessions.count == 1)
         expect(sessions.first?.percentUsed == 4)
         try expect(try store.members(app: app.key, interval: DateInterval(start: now.addingTimeInterval(-3600), end: now)).first?.name == "A")
+    }
+
+    func displayAndGraphicsAreReportedSeparately() throws {
+        let store = try temporaryStore()
+        let now = Date()
+        let app = AppIdentity(key: "app:/A.app", name: "A", bundlePath: "/A.app", category: .app)
+        for i in 0..<10 {
+            let end = now.addingTimeInterval(Double(i - 10) * 60), start = end.addingTimeInterval(-60)
+            var usage = AppUsage(app: app, joules: 300, cpuSeconds: 6, gpuSeconds: 20, idleWakeups: 0, members: ["A": 300])
+            usage.gpuJoules = 240
+            usage.aneJoules = 30
+            // 10 W in all: 5 W the app, 2 W the display, 3 W left.
+            try store.record(power: PowerSample(start: start, end: end, source: .battery, percent: 90 - Double(i), watts: 10,
+                                                remainingWh: 50, fullWh: 100, brightness: 0.5, frontmost: app.key, displayWatts: 2),
+                             interval: Interval(start: start, end: end, usages: [usage]))
+        }
+        let report = try store.report(DateInterval(start: now.addingTimeInterval(-3600), end: now), bucket: 900, batteryOnly: false)
+        expect(report.breakdown.apps == 3000)
+        expect(abs(report.breakdown.display - 1200) < 0.001)
+        expect(abs(report.breakdown.hardware - 1800) < 0.001)
+        expect(abs(report.totalJoules - 6000) < 0.001)
+        expect(report.apps.first?.gpuJoules == 2400)
+        expect(report.apps.first?.aneJoules == 300)
+        expect(report.breakdown.hardwareName == "Übrige Hardware")
+        let session = try require(try store.sessions(since: now.addingTimeInterval(-3600)).first)
+        let breakdown = try store.breakdown(of: session)
+        expect(abs(breakdown.entries.reduce(0) { $0 + $1.percent } - breakdown.percentUsed) < 0.001)
+        let display = try require(breakdown.entries.first { $0.kind == .display })
+        expect(abs(display.percent - breakdown.percentUsed * 0.2) < 0.001)
     }
 
     func noticesRoundTrip() throws {
@@ -472,7 +745,21 @@ run("AccountantTests.helpersAndResponsibleProcessesJoinTheirApp") { try Accounta
 run("AccountantTests.reusedPidDoesNotProduceADelta") { try AccountantTests().reusedPidDoesNotProduceADelta() }
 run("AccountantTests.sleepBetweenSnapshotsDiscardsTheInterval") { try AccountantTests().sleepBetweenSnapshotsDiscardsTheInterval() }
 run("AccountantTests.gpuTimeIsDifferenced") { try AccountantTests().gpuTimeIsDifferenced() }
+run("AccountantTests.processLaunchedBetweenSnapshotsCountsFromZero") { try AccountantTests().processLaunchedBetweenSnapshotsCountsFromZero() }
+run("AccountantTests.firstGPUUseOfARunningProcessCounts") { try AccountantTests().firstGPUUseOfARunningProcessCounts() }
 run("AccountantTests.systemAppsAreAppsButFrameworkBundlesAreNot") { try AccountantTests().systemAppsAreAppsButFrameworkBundlesAreNot() }
+run("GraphicsTests.heavyNewcomerGetsTheEnergyNotTheCompositor") { try GraphicsTests().heavyNewcomerGetsTheEnergyNotTheCompositor() }
+run("GraphicsTests.twoStrangersShareByTime") { try GraphicsTests().twoStrangersShareByTime() }
+run("GraphicsTests.gpuEnergyLandsOnTheAppAndItsProcess") { try GraphicsTests().gpuEnergyLandsOnTheAppAndItsProcess() }
+run("GraphicsTests.railScaleStaysWithinBounds") { try GraphicsTests().railScaleStaysWithinBounds() }
+run("GraphicsTests.railAverageWeightsByTime") { try GraphicsTests().railAverageWeightsByTime() }
+run("CoalitionTests.exitedProcessesAndRootDaemonsAreCounted") { try CoalitionTests().exitedProcessesAndRootDaemonsAreCounted() }
+run("CoalitionTests.kernelBillsGraphicsPerCoalition") { try CoalitionTests().kernelBillsGraphicsPerCoalition() }
+run("CoalitionTests.graphicsOfAnExitedProcessIsNotPinnedOnAHelper") { try CoalitionTests().graphicsOfAnExitedProcessIsNotPinnedOnAHelper() }
+run("CoalitionTests.neuralEngineEnergyCountsForItsApp") { try CoalitionTests().neuralEngineEnergyCountsForItsApp() }
+run("CoalitionTests.billThatContradictsTheChipIsNotUsed") { try CoalitionTests().billThatContradictsTheChipIsNotUsed() }
+run("CoalitionTests.newCoalitionCountsFromZeroAnOldUnseenOneDoesNot") { try CoalitionTests().newCoalitionCountsFromZeroAnOldUnseenOneDoesNot() }
+run("CoalitionTests.kernelLayoutIsFoundByItsLandmark") { try CoalitionTests().kernelLayoutIsFoundByItsLandmark() }
 run("ProbeParsingTests.gpuCreatorPID") { try ProbeParsingTests().gpuCreatorPID() }
 run("ProbeParsingTests.batteryTelemetryUsesSignedValues") { try ProbeParsingTests().batteryTelemetryUsesSignedValues() }
 run("WarningTests.sustainedForegroundDrainWarnsOnceWithinCooldown") { try WarningTests().sustainedForegroundDrainWarnsOnceWithinCooldown() }
@@ -483,6 +770,7 @@ run("WarningTests.mutedAppsStaySilent") { try WarningTests().mutedAppsStaySilent
 run("WarningTests.sleepBlockerAfterThreshold") { try WarningTests().sleepBlockerAfterThreshold() }
 run("WarningTests.sleepDrain") { try WarningTests().sleepDrain() }
 run("StoreTests.reportSplitsAppsServicesAndHardware") { try StoreTests().reportSplitsAppsServicesAndHardware() }
+run("StoreTests.displayAndGraphicsAreReportedSeparately") { try StoreTests().displayAndGraphicsAreReportedSeparately() }
 run("StoreTests.noticesRoundTrip") { try StoreTests().noticesRoundTrip() }
 run("StoreTests.demoDataProducesAPlausibleWeek") { try StoreTests().demoDataProducesAPlausibleWeek() }
 run("EstimateTests.psTimeFormats") { try EstimateTests().psTimeFormats() }

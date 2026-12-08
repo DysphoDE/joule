@@ -21,6 +21,8 @@ enum Theme {
     }
     static let apps = Color(red: 0.36, green: 0.42, blue: 0.96)
     static let services = Color(red: 0.13, green: 0.68, blue: 0.66)
+    /// The backlight: a soft yellow, apart from the amber accent in both hue and lightness.
+    static let display = Color(red: 0.93, green: 0.78, blue: 0.24)
     static let hardware = Color(nsColor: .tertiaryLabelColor)
     static let charging = Color(red: 0.20, green: 0.78, blue: 0.40)
 

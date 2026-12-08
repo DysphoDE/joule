@@ -13,8 +13,11 @@ public struct PowerSample: Sendable {
     public var brightness: Double?
     /// Key of the frontmost app at the end of the interval.
     public var frontmost: String?
+    /// Average draw of the display backlight, nil where no sensor exists.
+    public var displayWatts: Double?
 
-    public init(start: Date, end: Date, source: PowerSource, percent: Double, watts: Double, remainingWh: Double, fullWh: Double, brightness: Double?, frontmost: String?) {
+    public init(start: Date, end: Date, source: PowerSource, percent: Double, watts: Double, remainingWh: Double, fullWh: Double, brightness: Double?, frontmost: String?, displayWatts: Double? = nil) {
+        self.displayWatts = displayWatts
         self.start = start
         self.end = end
         self.source = source
@@ -113,6 +116,17 @@ public final class Store: @unchecked Sendable {
         for table in ["usage", "usage_hourly"] where try !columns(of: table).contains("estimated") {
             try db.execute("ALTER TABLE \(table) ADD COLUMN estimated REAL NOT NULL DEFAULT 0")
         }
+        // Added in 1.1: measured display energy per interval, and the graphics part of each app's joules.
+        if try !columns(of: "power").contains("display_j") {
+            try db.execute("ALTER TABLE power ADD COLUMN display_j REAL")
+        }
+        for table in ["usage", "usage_hourly"] where try !columns(of: table).contains("gpu_j") {
+            try db.execute("ALTER TABLE \(table) ADD COLUMN gpu_j REAL NOT NULL DEFAULT 0")
+        }
+        // And the Neural Engine part.
+        for table in ["usage", "usage_hourly"] where try !columns(of: table).contains("ane_j") {
+            try db.execute("ALTER TABLE \(table) ADD COLUMN ane_j REAL NOT NULL DEFAULT 0")
+        }
         try removeRowsSpanningSleep()
     }
 
@@ -144,9 +158,13 @@ public final class Store: @unchecked Sendable {
             try db.transaction {
                 let t = power.end.timeIntervalSince1970
                 let source = power.source.rawValue
-                try db.run("INSERT OR REPLACE INTO power VALUES(?,?,?,?,?,?,?,?,?,?)",
-                           t, power.duration, source, power.percent, power.watts, power.remainingWh, power.fullWh,
-                           power.brightness, interval?.measuredJoules, power.frontmost)
+                // The display never drew more than the whole Mac.
+                let displayJoules = power.displayWatts.map { min($0, power.watts) * power.duration }
+                try db.run("""
+                    INSERT OR REPLACE INTO power(t, dt, source, percent, watts, remaining_wh, full_wh, brightness, measured_j, front, display_j)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """, t, power.duration, source, power.percent, power.watts, power.remainingWh, power.fullWh,
+                           power.brightness, interval?.measuredJoules, power.frontmost, displayJoules)
                 guard let interval else { return }
                 let hour = Int(t / 3600)
                 let dt = interval.duration
@@ -155,15 +173,15 @@ public final class Store: @unchecked Sendable {
                     // Tiny contributions only bloat the minute table; they still count in the hourly one.
                     let fg = usage.app.key == power.frontmost
                     if usage.joules >= 0.05 || usage.gpuSeconds > 0.01 || fg {
-                        try db.run("INSERT OR REPLACE INTO usage(t, app, source, joules, cpu, gpu, wakeups, fg, dt, estimated) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                                   t, usage.app.key, source, usage.joules, usage.cpuSeconds, usage.gpuSeconds, usage.idleWakeups, fg, dt, usage.estimatedJoules)
+                        try db.run("INSERT OR REPLACE INTO usage(t, app, source, joules, cpu, gpu, wakeups, fg, dt, estimated, gpu_j, ane_j) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   t, usage.app.key, source, usage.joules, usage.cpuSeconds, usage.gpuSeconds, usage.idleWakeups, fg, dt, usage.estimatedJoules, usage.gpuJoules, usage.aneJoules)
                     }
                     try db.run("""
-                        INSERT INTO usage_hourly(hour, app, source, joules, cpu, gpu, wakeups, fg_seconds, seconds, estimated) VALUES(?,?,?,?,?,?,?,?,?,?)
+                        INSERT INTO usage_hourly(hour, app, source, joules, cpu, gpu, wakeups, fg_seconds, seconds, estimated, gpu_j, ane_j) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(hour, app, source) DO UPDATE SET joules=joules+excluded.joules, cpu=cpu+excluded.cpu,
                         gpu=gpu+excluded.gpu, wakeups=wakeups+excluded.wakeups, fg_seconds=fg_seconds+excluded.fg_seconds, seconds=seconds+excluded.seconds,
-                        estimated=estimated+excluded.estimated
-                        """, hour, usage.app.key, source, usage.joules, usage.cpuSeconds, usage.gpuSeconds, usage.idleWakeups, fg ? dt : 0.0, dt, usage.estimatedJoules)
+                        estimated=estimated+excluded.estimated, gpu_j=gpu_j+excluded.gpu_j, ane_j=ane_j+excluded.ane_j
+                        """, hour, usage.app.key, source, usage.joules, usage.cpuSeconds, usage.gpuSeconds, usage.idleWakeups, fg ? dt : 0.0, dt, usage.estimatedJoules, usage.gpuJoules, usage.aneJoules)
                     for (member, joules) in usage.members where joules >= 0.01 {
                         try db.run("""
                             INSERT INTO members VALUES(?,?,?,?)

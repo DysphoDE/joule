@@ -11,12 +11,18 @@ public enum Narrative {
         let apps = entries.filter { $0.kind == .app }
         let appsShare = apps.reduce(0) { $0 + $1.percent }
         let hardware = entries.first { $0.kind == .hardware }?.percent ?? 0
+        /// Measured separately only on Macs with a backlight sensor; otherwise part of `hardware`.
+        let display = entries.first { $0.kind == .display }?.percent
         let sleep = entries.first { $0.kind == .sleep }?.percent ?? 0
         let top = entries.first
 
         // 1. The biggest item.
-        if top?.kind == .hardware, hardware >= total * 0.4 {
-            var sentence = String(localized: "Den größten Teil, \(p(hardware)) von \(p(total)), hat dein Mac selbst gebraucht: Bildschirm, Grafikchip, Speicher und WLAN – alles, was sich keiner einzelnen App direkt zurechnen lässt.")
+        if top?.kind == .display, let display {
+            sentences.append(String(localized: "Am meisten hat das Display verbraucht: \(p(display)) – \(portion(display / total)) des Verlusts."))
+        } else if top?.kind == .hardware, hardware >= total * 0.4 {
+            var sentence = display == nil
+                ? String(localized: "Den größten Teil, \(p(hardware)) von \(p(total)), hat dein Mac selbst gebraucht: Bildschirm, Grafikchip, Speicher und WLAN – alles, was sich keiner einzelnen App direkt zurechnen lässt.")
+                : String(localized: "Den größten Teil, \(p(hardware)) von \(p(total)), hat die übrige Hardware gebraucht: Speicher, SSD, Funk und Wandlerverluste – alles, was weder einer App noch dem Display zuzurechnen ist.")
             if appsShare < total * 0.15 { sentence += " " + String(localized: "Deine Apps haben dabei kaum eine Rolle gespielt.") }
             sentences.append(sentence)
         } else if let top, top.kind == .app || top.kind == .service {
@@ -57,7 +63,7 @@ public enum Narrative {
         }
 
         // 5. Brightness, when the screen dominates.
-        if let brightness = breakdown.averageBrightness, brightness >= 0.7, hardware >= total * 0.4 {
+        if let brightness = breakdown.averageBrightness, brightness >= 0.7, display.map({ $0 >= total * 0.2 }) ?? (hardware >= total * 0.4) {
             sentences.append(String(localized: "Die Helligkeit stand im Schnitt bei \(Format.percent(brightness * 100)). Etwas dunkler bringt hier am meisten."))
         }
 

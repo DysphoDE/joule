@@ -129,8 +129,9 @@ private struct EnergySplitCard: View {
 
     var body: some View {
         let parts: [(String, Double, Color)] = [(String(localized: "Apps"), report.breakdown.apps, Theme.apps),
-                                                 (String(localized: "macOS-Dienste"), report.breakdown.services, Theme.services),
-                                                 (String(localized: "Display & Hardware"), report.breakdown.hardware, Theme.hardware)]
+                                                 (String(localized: "macOS-Dienste"), report.breakdown.services, Theme.services)]
+            + (report.breakdown.display > 0 ? [(String(localized: "Display"), report.breakdown.display, Theme.display)] : [])
+            + [(report.breakdown.hardwareName, report.breakdown.hardware, Theme.hardware)]
         Card {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Wohin die Energie ging").font(.system(size: 15, weight: .semibold))
@@ -161,10 +162,12 @@ private struct EnergySplitCard: View {
     }
 
     private var sentence: String {
-        let hardware = report.share(report.breakdown.hardware)
+        let hardware = report.share(report.breakdown.hardware + report.breakdown.display)
         let top = report.apps.first { $0.app.category == .app }
         var text = hardware >= 0.5
-            ? String(localized: "Mehr als die Hälfte hat der Mac selbst gebraucht – vor allem Bildschirm und Grafik.")
+            ? (report.breakdown.display > 0
+                ? String(localized: "Mehr als die Hälfte hat der Mac selbst gebraucht – Display und übrige Hardware.")
+                : String(localized: "Mehr als die Hälfte hat der Mac selbst gebraucht – vor allem Bildschirm und Grafik."))
             : String(localized: "Deine Apps und Dienste machten zusammen \(Format.share(1 - hardware)) aus.")
         if let top { text += " " + String(localized: "Größte App: \(top.app.name) mit \(Format.energy(top.joules)).") }
         return text
@@ -255,20 +258,27 @@ struct PowerChart: View {
                             Text(bucket.start.formatted(.dateTime.weekday(.abbreviated).hour().minute())).foregroundStyle(.secondary)
                             readout(String(localized: "Apps"), bucket.watts(\.apps), Theme.apps)
                             readout(String(localized: "Dienste"), bucket.watts(\.services), Theme.services)
+                            if report.breakdown.display > 0 { readout(String(localized: "Display"), bucket.watts(\.display), Theme.display) }
                             readout(String(localized: "Hardware"), bucket.watts(\.hardware), .secondary)
                             Text(Format.watts(bucket.watts)).font(Theme.number(13))
                         }
                         .font(.system(size: 11.5))
                     } else {
-                        Legend(items: [("Apps", Theme.apps), ("macOS-Dienste", Theme.services), ("Display & Hardware", Theme.hardware)])
+                        if report.breakdown.display > 0 {
+                            Legend(items: [("Apps", Theme.apps), ("macOS-Dienste", Theme.services), ("Display", Theme.display), ("Übrige Hardware", Theme.hardware)])
+                        } else {
+                            Legend(items: [("Apps", Theme.apps), ("macOS-Dienste", Theme.services), ("Display & Hardware", Theme.hardware)])
+                        }
                     }
                 }
                 Chart {
                     ForEach(report.buckets) { bucket in
                         let end = bucket.start.addingTimeInterval(period.bucket * 0.82)
-                        let apps = bucket.watts(\.apps), services = bucket.watts(\.services), total = bucket.watts
+                        let apps = bucket.watts(\.apps), services = bucket.watts(\.services), display = bucket.watts(\.display), total = bucket.watts
                         let highlighted = selectedBucket == nil || selectedBucket?.start == bucket.start
-                        ForEach([("Apps", 0.0, apps), ("macOS-Dienste", apps, apps + services), ("Display & Hardware", apps + services, total)], id: \.0) { part in
+                        // The names only key the colours; the legend above is the localized one.
+                        ForEach([("Apps", 0.0, apps), ("macOS-Dienste", apps, apps + services), ("Display", apps + services, apps + services + display),
+                                 ("Hardware", apps + services + display, total)], id: \.0) { part in
                             RectangleMark(xStart: .value("Start", bucket.start), xEnd: .value("Ende", end),
                                           yStart: .value("Watt", part.1), yEnd: .value("Watt", part.2))
                                 .foregroundStyle(by: .value("Teil", part.0))
@@ -276,7 +286,7 @@ struct PowerChart: View {
                         }
                     }
                 }
-                .chartForegroundStyleScale(["Apps": Theme.apps, "macOS-Dienste": Theme.services, "Display & Hardware": Theme.hardware])
+                .chartForegroundStyleScale(["Apps": Theme.apps, "macOS-Dienste": Theme.services, "Display": Theme.display, "Hardware": Theme.hardware])
                 .chartLegend(.hidden)
                 .chartXScale(domain: report.interval.start...report.interval.end)
                 .chartXSelection(value: $hovered)

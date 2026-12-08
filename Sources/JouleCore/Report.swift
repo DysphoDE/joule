@@ -37,14 +37,26 @@ public enum Period: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct Breakdown: Sendable, Hashable {
-    /// Measured CPU energy of regular apps.
+    /// Processor and graphics energy of regular apps.
     public var apps: Double = 0
-    /// Measured CPU energy of macOS services and command-line tools.
+    /// Processor and graphics energy of macOS services and command-line tools.
     public var services: Double = 0
-    /// System draw not explained by readable processes: display, GPU, memory, radios, root daemons.
+    /// Measured energy of the display backlight; 0 for data recorded without the sensor.
+    public var display: Double = 0
+    /// System draw nothing else explains: memory, storage, radios, speakers, conversion losses
+    /// (and the display, where it was not measured).
     public var hardware: Double = 0
 
-    public var total: Double { apps + services + hardware }
+    public init() {}
+
+    public var total: Double { apps + services + display + hardware }
+}
+
+extension Breakdown {
+    /// Without a display measurement the remainder still contains the screen.
+    public var hardwareName: String {
+        display > 0 ? String(localized: "Übrige Hardware") : String(localized: "Display & Hardware")
+    }
 }
 
 public struct AppTotal: Sendable, Identifiable, Hashable {
@@ -57,6 +69,10 @@ public struct AppTotal: Sendable, Identifiable, Hashable {
     public var activeSeconds: Double
     /// Part of `joules` estimated from CPU time rather than measured.
     public var estimatedJoules: Double = 0
+    /// Part of `joules` the graphics chip used.
+    public var gpuJoules: Double = 0
+    /// Part of `joules` the Neural Engine used.
+    public var aneJoules: Double = 0
     public var id: String { app.key }
 
     /// Mostly estimated (WindowServer & other processes read via ps).
@@ -151,7 +167,7 @@ extension Store {
 
             var lastPercent: Double?
             var lastSource: PowerSource?
-            try database.query("SELECT t, dt, source, percent, watts, full_wh, measured_j FROM power WHERE t > ? AND t <= ? ORDER BY t", from, to) { row in
+            try database.query("SELECT t, dt, source, percent, watts, full_wh, measured_j, display_j FROM power WHERE t > ? AND t <= ? ORDER BY t", from, to) { row in
                 let t = row.double(0), dt = row.double(1)
                 let source = PowerSource(rawValue: row.string(2)) ?? .adapter
                 let percent = row.double(3), watts = row.double(4)
@@ -163,15 +179,19 @@ extension Store {
                 }
                 if batteryOnly && source != .battery { return }
                 let joules = watts * dt
-                // Everything the readable processes did not explain.
-                let hardware = max(0, joules - (row.optionalDouble(6) ?? 0))
+                // Processes first, then the display; what is left is the rest of the hardware.
+                let unexplained = max(0, joules - (row.optionalDouble(6) ?? 0))
+                let display = min(unexplained, row.optionalDouble(7) ?? 0)
+                let hardware = unexplained - display
                 report.recordedSeconds += dt
                 if source == .battery { report.batterySeconds += dt }
                 report.breakdown.hardware += hardware
+                report.breakdown.display += display
                 let i = bucketIndex(t - dt / 2)
                 var b = touch(i)
                 b.seconds += dt
                 b.breakdown.hardware += hardware
+                b.breakdown.display += display
                 if source == .battery { b.batterySeconds += dt }
                 buckets[i] = b
             }
@@ -179,7 +199,7 @@ extension Store {
             // Recent ranges use minute rows, older ones the hourly aggregates.
             let useMinutes = interval.start > Date().addingTimeInterval(-7 * 86400 + 3600)
             var totals: [String: AppTotal] = [:]
-            func add(_ key: String, t: Double, joules: Double, cpu: Double, gpu: Double, wakeups: Double, fg: Double, seconds: Double, estimated: Double) {
+            func add(_ key: String, t: Double, joules: Double, cpu: Double, gpu: Double, wakeups: Double, fg: Double, seconds: Double, estimated: Double, gpuJoules: Double, aneJoules: Double) {
                 let app = apps[key] ?? AppIdentity(key: key, name: key, bundlePath: nil,
                                                    category: AppCategory(rawValue: String(key.prefix { $0 != ":" })) ?? .tool)
                 var total = totals[key] ?? AppTotal(app: app, joules: 0, cpuSeconds: 0, gpuSeconds: 0, idleWakeups: 0, foregroundSeconds: 0, activeSeconds: 0)
@@ -190,6 +210,8 @@ extension Store {
                 total.foregroundSeconds += fg
                 total.activeSeconds += seconds
                 total.estimatedJoules += estimated
+                total.gpuJoules += gpuJoules
+                total.aneJoules += aneJoules
                 totals[key] = total
                 let i = bucketIndex(t)
                 var b = touch(i)
@@ -198,16 +220,16 @@ extension Store {
                 buckets[i] = b
             }
             if useMinutes {
-                try database.query("SELECT t, app, joules, cpu, gpu, wakeups, fg, dt, estimated FROM usage WHERE t > ? AND t <= ? \(sourceFilter)", from, to) { row in
+                try database.query("SELECT t, app, joules, cpu, gpu, wakeups, fg, dt, estimated, gpu_j, ane_j FROM usage WHERE t > ? AND t <= ? \(sourceFilter)", from, to) { row in
                     let dt = row.double(7)
                     add(row.string(1), t: row.double(0) - dt / 2, joules: row.double(2), cpu: row.double(3), gpu: row.double(4),
-                        wakeups: row.double(5), fg: row.int(6) == 1 ? dt : 0, seconds: dt, estimated: row.double(8))
+                        wakeups: row.double(5), fg: row.int(6) == 1 ? dt : 0, seconds: dt, estimated: row.double(8), gpuJoules: row.double(9), aneJoules: row.double(10))
                 }
             } else {
-                try database.query("SELECT hour, app, joules, cpu, gpu, wakeups, fg_seconds, seconds, estimated FROM usage_hourly WHERE hour >= ? AND hour < ? \(sourceFilter)",
+                try database.query("SELECT hour, app, joules, cpu, gpu, wakeups, fg_seconds, seconds, estimated, gpu_j, ane_j FROM usage_hourly WHERE hour >= ? AND hour < ? \(sourceFilter)",
                                    Int(from / 3600), Int(to / 3600) + 1) { row in
                     add(row.string(1), t: Double(row.int(0)) * 3600 + 1800, joules: row.double(2), cpu: row.double(3), gpu: row.double(4),
-                        wakeups: row.double(5), fg: row.double(6), seconds: row.double(7), estimated: row.double(8))
+                        wakeups: row.double(5), fg: row.double(6), seconds: row.double(7), estimated: row.double(8), gpuJoules: row.double(9), aneJoules: row.double(10))
                 }
             }
             report.apps = totals.values.filter { $0.joules > 0.5 || $0.gpuSeconds > 1 }.sorted { $0.joules > $1.joules }
@@ -337,7 +359,7 @@ extension Store {
 
 /// One line of "where did the X % go".
 public struct ShareEntry: Sendable, Identifiable, Hashable {
-    public enum Kind: Sendable, Hashable { case app, service, others, hardware, sleep }
+    public enum Kind: Sendable, Hashable { case app, service, others, display, hardware, sleep }
 
     public var kind: Kind
     public var name: String
@@ -397,8 +419,12 @@ extension Store {
         if rest > 0.5 {
             entries.append(ShareEntry(kind: .others, name: String(localized: "Weitere Apps & Dienste"), app: nil, joules: rest, percent: percent(rest), estimated: false))
         }
+        if report.breakdown.display > 0 {
+            entries.append(ShareEntry(kind: .display, name: String(localized: "Display"), app: nil, joules: report.breakdown.display,
+                                      percent: percent(report.breakdown.display), estimated: false))
+        }
         if report.breakdown.hardware > 0 {
-            entries.append(ShareEntry(kind: .hardware, name: String(localized: "Display & Hardware"), app: nil, joules: report.breakdown.hardware,
+            entries.append(ShareEntry(kind: .hardware, name: report.breakdown.hardwareName, app: nil, joules: report.breakdown.hardware,
                                       percent: percent(report.breakdown.hardware), estimated: false))
         }
         if sleepLost > 0 {

@@ -35,7 +35,7 @@ struct MenuPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             if let power = monitor.power {
-                PowerSplitView(total: power.systemWatts, split: monitor.liveSplit, compact: true)
+                PowerSplitView(total: monitor.liveWatts ?? power.systemWatts, split: monitor.liveSplit)
             }
             Sparkline(points: monitor.recentPower).frame(height: 40)
             sessionBox
@@ -69,7 +69,7 @@ struct MenuPanel: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text(Format.watts(power.systemWatts)).font(Theme.number(20)).foregroundStyle(Theme.accent)
+                    Text(Format.watts(monitor.liveWatts ?? power.systemWatts)).font(Theme.number(20)).foregroundStyle(Theme.accent)
                     Text("ganzer Mac").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             } else {
@@ -84,7 +84,7 @@ struct MenuPanel: View {
             HStack {
                 Text("Apps").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 Spacer()
-                Text("Prozessor-Energie").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                Text("Prozessor, Grafik, Neural Engine").font(.system(size: 10.5)).foregroundStyle(.tertiary)
             }
             .padding(.bottom, 4)
             VStack(spacing: 0) {
@@ -307,10 +307,13 @@ private struct MethodView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                item("Gesamter Mac", "bolt.fill", "Die Leistung kommt direkt aus der Akku-Elektronik (SystemLoad): alles, was der Mac gerade braucht – Display, Prozessor, Grafik, Speicher, Funk. Joule liest sie alle 10 Sekunden.")
-                item("Pro App", "square.grid.2x2.fill", "macOS zählt für jeden Prozess die Energie, die der Prozessor für ihn aufwendet. Joule liest diese Zähler jede Minute (bei offenem Fenster alle 3 Sekunden) und rechnet die Differenz. Helfer-Prozesse und Dienste wie WebKit werden der App zugeordnet, für die sie arbeiten – genau wie in der Aktivitätsanzeige.")
-                item("Geschätzt", "questionmark.circle", "Prozesse anderer Benutzer – vor allem WindowServer, der den Bildschirm zusammensetzt – darf Joule ohne Administratorrechte nicht messen. Ihre Prozessorzeit liefert das Systemwerkzeug ps; Joule rechnet sie mit dem Verbrauch pro Prozessorsekunde der messbaren Prozesse in Energie um. Solche Werte tragen das Zeichen „≈“ und „geschätzt“.")
-                item("Display & Hardware", "display", "Was der Mac insgesamt braucht, abzüglich aller Prozesse. Darin stecken Bildschirm, Grafikchip, Speicher, WLAN und der Kernel.")
+                item("Gesamter Mac", "bolt.fill", "Die Leistung kommt aus den Stromsensoren des Mac (SMC): alles, was er gerade braucht – Display, Prozessor, Grafik, Speicher, Funk. Joule liest sie alle 5 Sekunden, bei offenem Fenster jede Sekunde. Fehlt der Sensor, springt die Akku-Elektronik ein; sie meldet nur etwa einmal pro Minute einen neuen Wert.")
+                item("Pro App: Prozessor", "square.grid.2x2.fill", "macOS zählt für jede App samt ihren Helfern, Diensten und gestarteten Programmen die Energie, die der Prozessor für sie aufwendet – auch für Prozesse, die schon wieder beendet sind, und für Systemprozesse. Joule liest diese Zähler jede Minute (bei offenem Fenster alle 3 Sekunden). Der Zähler erfasst nur einen Teil dessen, was der Prozessor wirklich zieht; Joule rechnet ihn deshalb auf den Wert des Prozessor-Sensors hoch.")
+                item("Pro App: Grafik", "cube.transparent.fill", "macOS rechnet jeder App die Energie zu, die der Grafikchip für sie verbraucht hat. Joule gleicht die Summe laufend mit dem Zähler des Chips ab. So tauchen Spiele, Videoschnitt und lokale KI-Modelle mit ihrem echten Verbrauch auf. Passen die Zahlen einmal nicht zusammen, teilt Joule die Energie des Chips nach der GPU-Zeit der Apps auf.")
+                item("Pro App: Neural Engine", "brain", "macOS rechnet jeder App auch die Energie zu, die der KI-Chip (Neural Engine) für sie verbraucht hat – etwa für Bilderkennung, Diktat oder lokale KI-Modelle. Joule übernimmt diesen Wert; einen zweiten Zähler zum Abgleich gibt es dafür nicht.")
+                item("Geschätzt", "questionmark.circle", "Nur wenn macOS die Zähler je App nicht herausgibt: Dann darf Joule Prozesse anderer Benutzer – vor allem WindowServer, der den Bildschirm zusammensetzt – nicht messen. Ihre Prozessorzeit liefert das Systemwerkzeug ps; Joule rechnet sie mit dem Verbrauch pro Prozessorsekunde der messbaren Prozesse in Energie um. Solche Werte tragen das Zeichen „≈“ und „geschätzt“.")
+                item("Display", "sun.max.fill", "Die Hintergrundbeleuchtung hat einen eigenen Sensor. Hohe Helligkeit und helle Inhalte kosten mehr.")
+                item("Übrige Hardware", "memorychip.fill", "Was der Mac insgesamt braucht, abzüglich aller Prozesse und des Displays: Speicher, SSD, WLAN, Lautsprecher, angeschlossene Geräte und Wandlerverluste. Auf Macs ohne Display-Sensor und in älteren Aufzeichnungen steckt hier auch der Bildschirm („Display & Hardware“).")
                 item("Akku-Prozent", "battery.50percent", "„3 % Akku“ heißt: Diese Energie entspricht 3 % einer vollen Ladung deines Akkus in seinem heutigen Zustand.")
                 item("Privat", "lock.fill", "Alles bleibt auf diesem Mac. Keine Netzwerkverbindung, keine Rechte nötig.")
             }

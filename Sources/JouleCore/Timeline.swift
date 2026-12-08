@@ -151,7 +151,10 @@ extension Narrative {
         let apps = breakdown.entries.filter { $0.kind == .app }.reduce(0) { $0 + $1.percent }
         let appsText = String(localized: "Apps zusammen \(Format.percent(apps, digits: 1)).")
         switch top.kind {
-        case .hardware: return String(localized: "Größter Posten: Bildschirm und Grundlast.") + " " + appsText
+        case .display: return String(localized: "Größter Posten: das Display.") + " " + appsText
+        case .hardware:
+            let measuredDisplay = breakdown.entries.contains { $0.kind == .display }
+            return (measuredDisplay ? String(localized: "Größter Posten: die übrige Hardware.") : String(localized: "Größter Posten: Bildschirm und Grundlast.")) + " " + appsText
         case .sleep: return String(localized: "Größter Posten: der Ruhezustand.") + " " + appsText
         default: return String(localized: "Größter Posten: \(top.name) mit \(Format.percent(top.percent, digits: 1)).")
         }

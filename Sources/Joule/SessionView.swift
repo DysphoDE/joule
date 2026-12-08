@@ -222,7 +222,9 @@ private struct ShareRow: View {
         case .app, .service:
             if let app = entry.app { AppIcon(app: app, size: 26) }
         case .others: SymbolTile(symbol: "square.stack.3d.up.fill", tint: Theme.services)
-        case .hardware: SymbolTile(symbol: "display", tint: .secondary)
+        case .display: SymbolTile(symbol: "sun.max.fill", tint: Theme.display)
+        // Without a display measurement this row still contains the screen.
+        case .hardware: SymbolTile(symbol: entry.name == Breakdown().hardwareName ? "display" : "memorychip.fill", tint: .secondary)
         case .sleep: SymbolTile(symbol: "moon.zzz.fill", tint: .indigo)
         }
     }
@@ -233,6 +235,7 @@ extension ShareEntry {
         switch kind {
         case .app: Theme.apps
         case .service, .others: Theme.services
+        case .display: Theme.display
         case .hardware: Theme.hardware
         case .sleep: .indigo.opacity(0.75)
         }

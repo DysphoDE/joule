@@ -171,6 +171,15 @@ struct AppDetail: View {
                         Metric(label: "Anteil gesamt", value: Format.share(report.share(total.joules)))
                     }
                     GridRow {
+                        Metric(label: "Davon Prozessor", value: Format.energy(max(0, total.joules - total.gpuJoules - total.aneJoules)))
+                        Metric(label: "Davon Grafik", value: total.gpuJoules >= 0.5 ? Format.energy(total.gpuJoules) : "–")
+                    }
+                    if total.aneJoules >= 0.5 {
+                        GridRow {
+                            Metric(label: "Davon Neural Engine", value: Format.energy(total.aneJoules))
+                        }
+                    }
+                    GridRow {
                         Metric(label: "CPU-Zeit", value: Format.duration(total.cpuSeconds, short: true))
                         Metric(label: "GPU-Zeit", value: total.gpuSeconds >= 1 ? Format.duration(total.gpuSeconds, short: true) : "–")
                     }
@@ -239,8 +248,8 @@ struct AppDetail: View {
             if total.app.name == "WindowServer" { text += " " + String(localized: "WindowServer setzt alles zusammen, was du auf dem Bildschirm siehst – Animationen, Videos und viele offene Fenster lassen ihn arbeiten.") }
             return text
         }
-        var text = String(localized: "Gemessen wird die Energie, die der Prozessor für diese App aufwendet – inklusive Helfer-Prozesse und Dienste, die macOS ihr zuordnet.")
-        if total.gpuSeconds >= 1 { text += " " + String(localized: "Grafikarbeit (GPU-Zeit) steckt im Anteil „Display & Hardware“.") }
+        var text = String(localized: "Gemessen wird die Energie, die Prozessor, Grafikchip und Neural Engine für diese App aufwenden – inklusive Helfer-Prozesse und Dienste, die macOS ihr zuordnet.")
+        if total.gpuJoules < 0.5, total.gpuSeconds >= 1 { text += " " + String(localized: "Für ältere Aufzeichnungen fehlt die Grafik-Energie; sie steckt dort im Anteil der Hardware.") }
         if total.wakeupsPerSecond > 100 { text += " " + String(localized: "Viele Weckrufe halten den Prozessor aus dem Stromsparmodus – das kostet auch im Leerlauf Akku.") }
         return text
     }

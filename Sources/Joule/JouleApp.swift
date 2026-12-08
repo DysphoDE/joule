@@ -100,22 +100,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 }
 
-/// `Joule --probe`: prints one measurement to the terminal, for checking plausibility.
+/// `Joule --probe [rounds]`: prints measurements of five seconds each to the terminal, for checking plausibility.
+/// Several rounds show the GPU shares settling as the model learns each app's cost.
 enum Probe {
     static func run() {
+        let arguments = CommandLine.arguments
+        let rounds = arguments.firstIndex(of: "--probe").flatMap { $0 + 1 < arguments.count ? Int(arguments[$0 + 1]) : nil } ?? 1
         var accountant = Accountant()
+        var start = Date()
         _ = accountant.ingest(.capture())
-        let power = PowerProbe.read()
-        Thread.sleep(forTimeInterval: 5)
-        guard let interval = accountant.ingest(.capture()) else { print("Kein Intervall"); return }
-        if let power {
-            print("System: \(Format.watts(power.systemWatts)) · Akku \(Format.percent(power.percent)) · \(power.source.rawValue) · voll \(Format.number(power.fullWh)) Wh · Zustand \(Format.percent(power.healthPercent))")
-        }
-        let measured = interval.measuredJoules / interval.duration
-        print("Gemessen über Prozesse: \(Format.watts(measured)) in \(Format.number(interval.duration)) s")
-        for usage in interval.usages.prefix(15) {
-            print(String(format: "%7.2f W  cpu %5.2f  gpu %4.2f  %@ [%@]", usage.joules / interval.duration, usage.cpuSeconds / interval.duration,
-                         usage.gpuSeconds / interval.duration, usage.app.name, usage.app.category.rawValue))
+        for round in 1...max(1, rounds) {
+            // The rails are instantaneous: sample them every second, like the live view does.
+            var samples: [RailReading] = []
+            for _ in 0..<5 {
+                Thread.sleep(forTimeInterval: 1)
+                if let reading = SMCProbe.shared.read() { samples.append(reading.resolved(onBattery: PowerProbe.read()?.source == .battery)) }
+            }
+            let rails = RailAverage.of(samples, from: start, maxGap: 3)
+            let power = PowerProbe.read()
+            start = Date()
+            guard let interval = accountant.ingest(.capture(), cpuRailWatts: rails.cpu) else { print("Kein Intervall"); continue }
+            if rounds > 1 { print("— Runde \(round) —") }
+            if let power {
+                print("Akku-Elektronik: \(Format.watts(power.systemWatts)) · Akku \(Format.percent(power.percent)) · \(power.source.rawValue) · voll \(Format.number(power.fullWh)) Wh · Zustand \(Format.percent(power.healthPercent))")
+            }
+            func watts(_ value: Double?) -> String { value.map { Format.watts($0) } ?? "kein Sensor" }
+            print("Sensoren: gesamt \(watts(rails.system)) · Prozessor \(watts(rails.cpu)) · Display \(watts(rails.display)) · Grafik \(watts(interval.gpuJoules.map { $0 / interval.duration }))")
+            let measured = interval.measuredJoules / interval.duration
+            print("Prozessen zugeordnet: \(Format.watts(measured)) in \(Format.number(interval.duration)) s (\(interval.byCoalition ? "je App-Gruppe vom Kernel" : "je Prozess"), Prozessor-Zähler × \(Format.number(interval.cpuScale, digits: 2)))")
+            if let total = rails.system ?? power?.systemWatts {
+                print("Übrige Hardware: \(Format.watts(max(0, total - measured - (rails.display ?? 0))))")
+            }
+            for usage in interval.usages.prefix(rounds > 1 ? 6 : 15) {
+                print(String(format: "%7.2f W  davon Grafik %5.2f W  Neural Engine %5.2f W  cpu %5.2f  gpu %4.2f  %@ [%@]", usage.joules / interval.duration,
+                             usage.gpuJoules / interval.duration, usage.aneJoules / interval.duration,
+                             usage.cpuSeconds / interval.duration, usage.gpuSeconds / interval.duration, usage.app.name, usage.app.category.rawValue))
+            }
         }
         for blocker in AssertionProbe.readAll() { print("Hält wach: \(blocker.processName) – \(blocker.reason)") }
         print("Helligkeit:", DisplayProbe.brightness().map { Format.percent($0 * 100) } ?? "unbekannt")
